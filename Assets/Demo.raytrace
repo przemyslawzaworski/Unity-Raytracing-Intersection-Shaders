@@ -1,0 +1,228 @@
+// Path tracer adapted from Reinder Nijhoff's Ray Tracing - Primitives (MIT).
+// https://www.shadertoy.com/view/tl23Rm
+#pragma max_recursion_depth 1
+
+// Keep this layout identical to Payload in Demo.shader.
+struct Payload
+{
+    float3 normal;
+    float distance;
+    uint material;
+};
+
+RaytracingAccelerationStructure _Scene;
+RWTexture2D<float4> _Accumulation;
+Texture2D<float4> _DemoSkyTexture;
+SamplerState sampler_DemoSkyTexture;
+RWStructuredBuffer<float> _FocusDistance;
+float4 _Orbit;
+int _SampleIndex;
+int _MaxBounces;
+int _FocusOnly;
+float _Aperture;
+float _SkyExposure;
+static const float TAU = 6.28318530718;
+
+uint Hash(uint x)
+{
+    x ^= x >> 16;
+    x *= 0x7feb352du;
+    x ^= x >> 15;
+    x *= 0x846ca68bu;
+    return x ^ (x >> 16);
+}
+
+float Random(inout uint seed)
+{
+    seed = Hash(seed + 0x9e3779b9u);
+    return float(seed >> 8)*(1.0/16777216.0);
+}
+
+float2 Random2(inout uint seed)
+{
+    float x = Random(seed);
+    float y = Random(seed);
+    return float2(x,y);
+}
+
+float MaterialHash(float p)
+{
+    p = frac(p*.1031);
+    p *= p+19.19;
+    p *= p+p;
+    return frac(p);
+}
+
+void MaterialProperties(float3 pos, uint id, out float3 albedo, out uint type, out float roughness)
+{
+    float m = (float)id;
+    albedo = .5+.5*cos(TAU*(m*.59996323+.5+float3(0,.1,.2)));
+    if (id == 1)
+    {
+        float checker = frac((floor(pos.x*5.0)+floor(pos.z*5.0))*.5)*2.0;
+        albedo = .25+.25*checker;
+        roughness = .75*albedo.x-.15;
+        type = 1;
+    }
+    else
+    {
+        type = (uint)floor(MaterialHash(m+.3)*3.0);
+        roughness = (1.0-(float)type*.475)*MaterialHash(m);
+    }
+}
+
+float Fresnel(float cosine, float f0, float roughness)
+{
+    return f0+(max(1.0-roughness,f0)-f0)*pow(1.0-saturate(cosine),5.0);
+}
+
+float3 Around(float3 n, float2 r, float z)
+{
+    float3 u = normalize(cross(n,abs(n.y)>.5 ? float3(1,0,0) : float3(0,1,0)));
+    float3 v = cross(u,n);
+    float a = sqrt(saturate(1.0-z*z));
+    return normalize(a*cos(TAU*r.x)*u+a*sin(TAU*r.x)*v+z*n);
+}
+
+float3 Diffuse(float3 n, inout uint seed)
+{
+    float2 r = Random2(seed);
+    return Around(n,r,sqrt(1.0-r.y));
+}
+
+float3 Rough(float3 side, float3 direction, float roughness, inout uint seed)
+{
+    float2 r = Random2(seed);
+    float a = roughness*roughness;
+    float z = sqrt(saturate((1.0-r.y)/max(1.0+(a-1.0)*r.y,.00001)));
+    float3 result = Around(direction,r,z);
+    return dot(result,side)>0.0 ? result : direction;
+}
+
+[shader("miss")]
+void MissMain(inout Payload payload : SV_RayPayload)
+{
+    payload.material = 0;
+}
+
+float3 CameraOrigin()
+{
+    float angle = 1.5+6.0*_Orbit.x;
+    return float3(.5+2.5*cos(angle),1.0+2.0*_Orbit.y,-.5+2.5*sin(angle));
+}
+
+void UpdateFocus()
+{
+    RayDesc ray;
+    ray.Origin = CameraOrigin();
+    ray.Direction = normalize(float3(.5,0,-.5)-ray.Origin);
+    ray.TMin = .0001;
+    ray.TMax = 100.0;
+    Payload hit = (Payload)0;
+    TraceRay(_Scene,RAY_FLAG_FORCE_OPAQUE,0xff,0,1,0,ray,hit);
+    _FocusDistance[0] = hit.material!=0 ? hit.distance : ray.TMax;
+}
+
+float3 SkyColor(float3 direction)
+{
+    float u = atan2(direction.z,direction.x)/TAU+0.5;
+    float v = asin(clamp(direction.y,-1.0,1.0))/3.14159265359+0.5;
+    return _DemoSkyTexture.SampleLevel(sampler_DemoSkyTexture,float2(u,v),0).rgb*_SkyExposure;
+}
+
+float3 Render(float3 ro, float3 rd, inout uint seed)
+{
+    float3 throughput = 1.0;
+    [loop] for (int bounce=0; bounce<_MaxBounces; ++bounce)
+    {
+        RayDesc ray;
+        ray.Origin = ro;
+        ray.Direction = rd;
+        ray.TMin = .0001;
+        ray.TMax = 100.0;
+        Payload hit = (Payload)0;
+        // The hardware traverses the TLAS/BLAS and invokes IntersectionMain.
+        // No worldhit() loop over all shapes exists in the ray generator.
+        TraceRay(_Scene,RAY_FLAG_FORCE_OPAQUE,0xff,0,1,0,ray,hit);
+        if (hit.material == 0)
+            return throughput*SkyColor(rd);
+        float3 position = ro+rd*hit.distance;
+        float3 normal = normalize(hit.normal);
+        float3 albedo;
+        uint type;
+        float roughness;
+        MaterialProperties(position,hit.material,albedo,type,roughness);
+        float3 face = dot(rd,normal)<0.0 ? normal : -normal;
+        if (type == 0)
+        {
+            float f = Fresnel(-dot(face,rd),.04,roughness);
+            if (Random(seed)<f)
+                rd = Rough(face,reflect(rd,face),roughness,seed);
+            else
+            {
+                throughput *= albedo;
+                rd = Diffuse(face,seed);
+            }
+        }
+        else if (type == 1)
+        {
+            throughput *= albedo;
+            rd = Rough(face,reflect(rd,face),roughness,seed);
+        }
+        else
+        {
+            // Correct total internal reflection and support both entry/exit roots.
+            float eta = dot(rd,normal)<0.0 ? 1.0/1.4 : 1.4;
+            float3 refracted = refract(rd,face,eta);
+            float r0 = (1.0-eta)/(1.0+eta);
+            float f = Fresnel(-dot(face,rd),r0*r0,roughness);
+            if (dot(refracted,refracted)<1e-8 || Random(seed)<f)
+                rd = Rough(face,reflect(rd,face),roughness,seed);
+            else
+                rd = Rough(-face,normalize(refracted),roughness,seed);
+        }
+        ro = position+normal*(dot(rd,normal)>0.0 ? .00015 : -.00015);
+    }
+    return 0.0;
+}
+
+[shader("raygeneration")]
+void RayGenMain()
+{
+    if (_FocusOnly != 0)
+    {
+        UpdateFocus();
+        return;
+    }
+
+    uint2 pixel = DispatchRaysIndex().xy;
+    uint2 size = DispatchRaysDimensions().xy;
+    uint seed = Hash(pixel.x+pixel.y*size.x+Hash((uint)_SampleIndex+1u));
+    float2 jitter = Random2(seed);
+    // Keep Unity's logical RenderTexture orientation. The final Graphics.Blit
+    // handles the Direct3D presentation convention; do not flip Y here again.
+    float2 p = (2.0*(float2(pixel)+jitter)-float2(size))/float(size.y);
+
+    // Original default camera (iMouse == 0) and lens.
+    float3 ro = CameraOrigin();
+    float3 forward = normalize(float3(.5,-.4,-.5)-ro);
+    float3 right = normalize(cross(forward,float3(0,1,0)));
+    float3 up = cross(right,forward);
+    float3 rd = normalize(p.x*right+p.y*up+1.6*forward);
+    // Focus is itself a DXR ray, updated when the accumulation is reset.
+    float focus = _FocusDistance[0];
+    float3 target = ro+focus*rd;
+    float2 r = Random2(seed);
+    float2 disk = sqrt(r.x)*float2(sin(TAU*r.y),cos(TAU*r.y))*_Aperture;
+    ro += right*disk.x+up*disk.y;
+    rd = normalize(target-ro);
+
+    float3 sampleColor = Render(ro,rd,seed);
+    float3 mean = sampleColor;
+    if (_SampleIndex>0)
+    {
+        float3 old = _Accumulation[pixel].rgb;
+        mean = old+(sampleColor-old)/((float)_SampleIndex+1.0);
+    }
+    _Accumulation[pixel] = float4(mean,1.0);
+}
